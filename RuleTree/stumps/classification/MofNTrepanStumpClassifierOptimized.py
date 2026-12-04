@@ -149,7 +149,8 @@ class MofNTrepanStumpClassifierOptimized(DecisionTreeStumpClassifier):
                 local_generator = SyntheticDataGenerator(
                     X_local, 
                     random_state=rng.randint(0, 100000), 
-                    categorical_features=getattr(context, 'categorical', None)
+                    categorical_features=getattr(context, 'categorical', None),
+                    generator_type=getattr(context, 'generator_type', 'kde')
                 )
                 
                 X_synth = np.empty((0, X_local.shape[1]))
@@ -161,6 +162,12 @@ class MofNTrepanStumpClassifierOptimized(DecisionTreeStumpClassifier):
                         
                 if len(X_synth) > n_synth:
                     X_synth = X_synth[:n_synth]
+
+                if context is not None and getattr(context, 'evaluate_synthetic', False):
+                    node_id_str = getattr(current_node, 'node_id', 'R')
+                    rep = local_generator.evaluate_quality(X_synth, verbose=False)
+                    if rep is not None:
+                       context.quality_reports[f"{node_id_str}_split"] = rep
                     
                 y_synth = np.asarray(context.oracle.predict(X_synth)).ravel()
                 X_extended = np.vstack((X_local, X_synth))

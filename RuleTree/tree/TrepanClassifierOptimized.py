@@ -58,23 +58,30 @@ class Oracle:
 
 
 class InternalPyTorchWrapper:
-    """Adapter interno per rendere compatibili i modelli PyTorch con l'Oracle di RuleTree."""
     def __init__(self, model):
+        import torch.nn as nn
         self.model = model
-        self.model.eval() 
+        # rebinding: FeedForwardNetwork sovrascrive train(), eval() lo chiamerebbe
+        self.model.train = nn.Module.train.__get__(self.model)
+        self.model.eval()
         self.device = next(self.model.parameters()).device
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         X_tensor = torch.tensor(X, dtype=torch.float32).to(self.device)
         with torch.no_grad():
             outputs = self.model(X_tensor)
-            _, preds = torch.max(outputs, 1)
-        return preds.cpu().numpy()
+        if outputs.shape[1] == 1:                      # <-- il fix
+            return (outputs.squeeze(1) > 0.5).long().cpu().numpy()
+        return outputs.argmax(dim=1).cpu().numpy()
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         X_tensor = torch.tensor(X, dtype=torch.float32).to(self.device)
         with torch.no_grad():
             outputs = self.model(X_tensor)
+        if outputs.shape[1] == 1:                      # <-- il fix
+            p1 = outputs.squeeze(1).clamp(0.0, 1.0)
+            probs = torch.stack([1.0 - p1, p1], dim=1)
+        else:
             probs = torch.softmax(outputs, dim=1)
         return probs.cpu().numpy()
 
@@ -96,7 +103,11 @@ class TrepanClassifierOptimized(RuleTreeClassifier):
                  categorical_features=None,       
                  categorical_threshold: int = 10,
                  min_real_samples: int = 30,
-                 max_internal_nodes=float('inf')):
+                 max_internal_nodes=float('inf'),
+                 generator_type: str = 'kde',
+                 evaluate_synthetic : bool = False):
+        
+        
         # se non inserisco altri stump, uso MofNTrepanStumpClassifier di default
         if base_stumps is None:
             base_stumps = [MofNTrepanStumpClassifierOptimized()]
@@ -132,6 +143,8 @@ class TrepanClassifierOptimized(RuleTreeClassifier):
         self.min_real_samples = min_real_samples
         self.max_internal_nodes = max_internal_nodes
         self._internal_nodes_count = 0
+        self.generator_type = generator_type
+        self.evaluate_synthetic = evaluate_synthetic
 
     def fit(self, X: np.ndarray = None, y: np.ndarray = None,
             X_ts=None, X_img=None, X_txt=None, sample_weight=None, **kwargs):
@@ -158,6 +171,7 @@ class TrepanClassifierOptimized(RuleTreeClassifier):
         self._X_train_temp = X
         self._total_samples = float(self._X_train_temp.shape[0]) if self._X_train_temp is not None else 1.0
         self.classes_ = self.classes_ if hasattr(self, 'classes_') else np.unique(y)
+        self.quality_reports={}
         
 
         # Call base fit
@@ -299,7 +313,7 @@ class TrepanClassifierOptimized(RuleTreeClassifier):
         elif idx is not None and len(idx) > 0:
             X_local = self._X_train_temp[idx]
             local_gen = SyntheticDataGenerator(X_local, random_state=self.random_state,
-                                       categorical_features=self.categorical)
+                                       categorical_features=self.categorical, generator_type=self.generator_type)
             
             # Calcolo dinamico basato su s_min e reach
             safe_idx = idx if idx is not None else []
@@ -350,6 +364,11 @@ class TrepanClassifierOptimized(RuleTreeClassifier):
                     y_oracle_constrained = np.concatenate((y_oracle_constrained, y_extra))
                     matches += np.sum(y_extra == base_label)
                     X_constrained = np.vstack((X_constrained, X_extra))
+
+                if self.evaluate_synthetic:
+                   rep = local_gen.evaluate_quality(X_constrained, verbose=False)
+                   if rep is not None: 
+                      self.quality_reports[f"{node_id}_fidelity"] = rep
 
                 fidelity = matches / len(X_constrained)
                 _, is_pure = get_fidelity_and_purity(y_oracle_constrained)
@@ -660,3 +679,73 @@ class TrepanClassifierOptimized(RuleTreeClassifier):
             print(f"  IF  {if_clause}")
             print(f"  THEN Predizione = {pred}")
             print(f"  [Fedeltà: {fid:.2%}, Copertura: {rch:.2%}]\n")
+
+    def print_synthetic_quality_reports(self):
+        """Stampa i QualityReport di SDV separando le statistiche per nodi Split e nodi Fidelity."""
+        if not getattr(self, 'evaluate_synthetic', False):
+            print("Valutazione disattivata (imposta evaluate_synthetic=True).")
+            return
+        if not getattr(self, 'quality_reports', None):
+            print("evaluate_synthetic è True, ma nessun report è stato generato durante il fit.")
+            return
+
+        split_metrics = []     # tuple (overall, shapes, trends) per _split
+        fidelity_metrics = []  # tuple (overall, shapes, trends) per _fidelity
+
+        print("\n" + "=" * 75)
+        print(f"  SDV QUALITY REPORTS PER NODO (Generatore: {self.generator_type.upper()})")
+        print("=" * 75)
+
+        for key, report in self.quality_reports.items():
+            props = report.get_properties().set_index('Property')['Score'].to_dict()
+            shapes = props.get('Column Shapes', np.nan)
+            trends = props.get('Column Pair Trends', np.nan)
+
+            # Recupero dai dettagli se qualche colonna costante (std=0) ha prodotto NaN
+            if np.isnan(shapes):
+                try:
+                    details = report.get_details(property_name='Column Shapes', table_name='table')
+                    shapes = float(details['Score'].dropna().mean())
+                except Exception:
+                    pass
+
+            if np.isnan(trends):
+                try:
+                    details = report.get_details(property_name='Column Pair Trends', table_name='table')
+                    trends = float(details['Score'].dropna().mean())
+                except Exception:
+                    pass
+
+            # Se SDMetrics ha ignorato tutte le coppie per correlazione reale sotto soglia, usa il fallback classico
+            if np.isnan(trends):
+                trends = getattr(report, '_fallback_trends', np.nan)
+
+            score = report.get_score()
+            if np.isnan(score):
+                score = float(np.nanmean([shapes, trends]))
+
+            if str(key).endswith('_split'):
+                split_metrics.append((score, shapes, trends))
+            elif str(key).endswith('_fidelity'):
+                fidelity_metrics.append((score, shapes, trends))
+
+            trends_str = f"{trends:.2%}" if not np.isnan(trends) else "N/A (std=0)"
+            print(f"  [{key:17s}] Overall: {score:.2%} | Shapes: {shapes:.2%} | Trends: {trends_str}")
+
+        def _print_group_summary(label, metrics_list):
+            if not metrics_list:
+                return
+            arr = np.array(metrics_list, dtype=float)
+            m_ov = np.nanmean(arr[:, 0])
+            m_sh = np.nanmean(arr[:, 1])
+            m_tr = np.nanmean(arr[:, 2])
+            tr_str = f"{m_tr:.2%}" if not np.isnan(m_tr) else "N/A"
+            print(f"  {label:28s} -> Overall: {m_ov:.2%} | Shapes: {m_sh:.2%} | Trends: {tr_str}")
+
+        all_metrics = split_metrics + fidelity_metrics
+        print("-" * 75)
+        _print_group_summary(f"MEDIA SPLIT ({len(split_metrics)} nodi)", split_metrics)
+        _print_group_summary(f"MEDIA FIDELITY ({len(fidelity_metrics)} nodi)", fidelity_metrics)
+        print("-" * 75)
+        _print_group_summary(f"MEDIA GLOBALE ({len(all_metrics)} nodi)", all_metrics)
+        print("=" * 75 + "\n")
